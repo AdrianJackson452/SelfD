@@ -4,7 +4,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Optional
+from typing import Dict, Optional
 
 import aiosqlite
 from telethon import TelegramClient, events, Button
@@ -26,7 +26,6 @@ BOT_API_ID = int(os.environ.get("BOT_API_ID", "2040"))
 BOT_API_HASH = os.environ.get("BOT_API_HASH", "b18441a1ff607e10a989891a5462e627")
 
 DEFAULT_SAVE_TARGET = "me"
-PENDING_TTL_SECONDS = 30 * 60
 TEMP_FILE_TTL_SECONDS = 24 * 3600
 
 if not BOT_TOKEN:
@@ -51,8 +50,8 @@ async def health_server():
     async def health(request):
         return web.json_response({
             "ok": True,
-            "user_logged_in": state.user_client is not None,
-            "pending": len(state.pendings),
+            "accounts": len(state.user_clients),
+            "phones": list(state.user_clients.keys()),
         })
 
     app = web.Application()
@@ -69,11 +68,10 @@ async def health_server():
 
 # ---------- Database ----------
 DB_INIT_SQL = """
-CREATE TABLE IF NOT EXISTS session (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+CREATE TABLE IF NOT EXISTS accounts (
+    phone TEXT PRIMARY KEY,
     api_id INTEGER NOT NULL,
     api_hash TEXT NOT NULL,
-    phone TEXT NOT NULL,
     session_string TEXT NOT NULL,
     password TEXT,
     created_at REAL NOT NULL
@@ -81,17 +79,6 @@ CREATE TABLE IF NOT EXISTS session (
 CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
-);
-CREATE TABLE IF NOT EXISTS pending_media (
-    unique_id TEXT PRIMARY KEY,
-    sender_id INTEGER,
-    sender_name TEXT,
-    chat_id INTEGER,
-    message_id INTEGER,
-    media_type TEXT,
-    caption TEXT,
-    received_at REAL,
-    save_target TEXT
 );
 """
 
@@ -118,25 +105,51 @@ async def init_db():
     async with aiosqlite.connect(DATABASE_PATH) as db:
         await db.executescript(DB_INIT_SQL)
         await db.commit()
+    await migrate_old_session()
 
 
-async def save_session_db(api_id, api_hash, phone, session_string, password=None):
+async def migrate_old_session():
+    """If previous single-account session table exists, copy to accounts."""
+    try:
+        row = await db_fetchone(
+            "SELECT api_id, api_hash, phone, session_string, password, created_at "
+            "FROM session WHERE id=1"
+        )
+    except Exception:
+        return
+    if not row:
+        return
+    api_id, api_hash, phone, session_str, password, created_at = row
     await db_execute(
-        "INSERT OR REPLACE INTO session "
-        "(id, api_id, api_hash, phone, session_string, password, created_at) "
-        "VALUES (1, ?, ?, ?, ?, ?, ?)",
-        (api_id, api_hash, phone, session_string, password, time.time()),
+        "INSERT OR IGNORE INTO accounts "
+        "(phone, api_id, api_hash, session_string, password, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (phone, api_id, api_hash, session_str, password, created_at or time.time()),
+    )
+    try:
+        await db_execute("DELETE FROM session WHERE id=1")
+    except Exception:
+        pass
+    print(f"[db] migrated old session for {phone}")
+
+
+async def save_account_db(phone, api_id, api_hash, session_string, password=None):
+    await db_execute(
+        "INSERT OR REPLACE INTO accounts "
+        "(phone, api_id, api_hash, session_string, password, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (phone, api_id, api_hash, session_string, password, time.time()),
     )
 
 
-async def load_session_db():
-    return await db_fetchone(
-        "SELECT api_id, api_hash, phone, session_string, password FROM session WHERE id=1"
+async def load_all_accounts_db():
+    return await db_fetchall(
+        "SELECT phone, api_id, api_hash, session_string, password FROM accounts"
     )
 
 
-async def clear_session_db():
-    await db_execute("DELETE FROM session WHERE id=1")
+async def remove_account_db(phone):
+    await db_execute("DELETE FROM accounts WHERE phone=?", (phone,))
 
 
 async def get_setting(key, default=None):
@@ -151,57 +164,11 @@ async def set_setting(key, value):
     )
 
 
-async def add_pending_db(p):
-    await db_execute(
-        "INSERT OR REPLACE INTO pending_media "
-        "(unique_id, sender_id, sender_name, chat_id, message_id, media_type, "
-        "caption, received_at, save_target) VALUES (?,?,?,?,?,?,?,?,?)",
-        (
-            p.unique_id, p.sender_id, p.sender_name, p.chat_id, p.message_id,
-            p.media_type, p.caption, p.received_at, p.save_target,
-        ),
-    )
-
-
-async def remove_pending_db(uid):
-    await db_execute("DELETE FROM pending_media WHERE unique_id=?", (uid,))
-
-
-async def load_all_pending_db():
-    rows = await db_fetchall(
-        "SELECT unique_id, sender_id, sender_name, chat_id, message_id, "
-        "media_type, caption, received_at, save_target FROM pending_media"
-    )
-    return [
-        PendingMedia(
-            unique_id=r[0], sender_id=r[1], sender_name=r[2], chat_id=r[3],
-            message_id=r[4], media_type=r[5], caption=r[6],
-            received_at=r[7], save_target=r[8],
-        )
-        for r in rows
-    ]
-
-
 # ---------- State ----------
 @dataclass
-class PendingMedia:
-    unique_id: str
-    sender_id: Optional[int]
-    sender_name: Optional[str]
-    chat_id: int
-    message_id: int
-    media_type: str
-    caption: str
-    received_at: float
-    save_target: str
-    message: Any = None
-
-
-@dataclass
 class Runtime:
-    user_client: Optional[TelegramClient] = None
+    user_clients: Dict[str, TelegramClient] = field(default_factory=dict)
     bot_client: Optional[TelegramClient] = None
-    pendings: dict = field(default_factory=dict)
     login_in_progress: bool = False
     login_state: str = ""
     login_data: dict = field(default_factory=dict)
@@ -282,187 +249,112 @@ def fmt_size(n) -> str:
     return f"{n:.1f} TB"
 
 
-# ---------- TTL handler ----------
-async def handle_ttl(event):
-    bot = state.bot_client
-    if bot is None:
-        return
+async def notify_owner(text: str, **kwargs):
+    if not state.bot_client:
+        return None
+    try:
+        return await state.bot_client.send_message(OWNER_ID, text, **kwargs)
+    except Exception as e:
+        print(f"[notify] {e}")
+        return None
 
-    uid = uuid.uuid4().hex
+
+# ---------- TTL handler (auto download + save) ----------
+async def handle_ttl(account_phone: str, client: TelegramClient, event):
     kind = media_kind(event)
     sname = sender_name(event)
     size = media_size(event)
     caption = event.message.message or ""
+    save_target = await get_setting("save_target", DEFAULT_SAVE_TARGET)
 
-    p = PendingMedia(
-        unique_id=uid,
-        sender_id=getattr(event, "sender_id", None),
-        sender_name=sname,
-        chat_id=event.chat_id,
-        message_id=event.id,
-        media_type=kind,
-        caption=caption,
-        received_at=time.time(),
-        save_target=await get_setting("save_target", DEFAULT_SAVE_TARGET),
-        message=event.message,
-    )
-    await add_pending_db(p)
-
-    text = (
-        f"📥 **New self-destructive {kind}**\n\n"
-        f"👤 From: **{sname}**\n"
-        f"📦 Size: `{fmt_size(size)}`\n"
-        f"⏰ At: `{time.strftime('%H:%M:%S')}`\n"
-    )
-    if caption:
-        text += f"💬 {caption[:200]}\n"
-    text += (
-        "\n❓ **Not downloaded yet.**\n"
-        "Click ✅ to download & save.\n"
-        "⚠️ Telegram expires view-once media after ~30 min."
+    status = await notify_owner(
+        f"⏳ Downloading **{kind}** from **{sname}** ({fmt_size(size)})\n"
+        f"📱 Account: `{account_phone}`",
+        parse_mode="Markdown",
     )
 
-    try:
-        msg = await bot.send_message(
-            OWNER_ID, text,
-            buttons=[
-                [Button.inline("✅ Save", f"save:{uid}".encode())],
-                [Button.inline("❌ Discard", f"discard:{uid}".encode())],
-            ],
-            parse_mode="Markdown",
-        )
-        state.pendings[uid] = (p, msg.id)
-    except Exception as e:
-        print(f"[ttl] send prompt failed: {e}")
-        await remove_pending_db(uid)
-
-
-# ---------- Callbacks ----------
-async def cb_save(uid: str, event):
-    item = state.pendings.get(uid)
-    if not item:
-        await event.answer("Expired or already handled.", alert=True)
-        return
-    p, msg_id = item
-
-    client = state.user_client
-    if client is None:
-        await event.answer("User client not logged in.", alert=True)
-        return
-
-    msg = p.message
-    if msg is None:
-        try:
-            msg = await client.get_messages(p.chat_id, ids=p.message_id)
-        except Exception as e:
-            await event.edit(
-                f"❌ Cannot re-fetch message: `{type(e).__name__}: {e}`",
-                buttons=None, parse_mode="Markdown",
-            )
-            return
-
-    if msg is None:
-        state.pendings.pop(uid, None)
-        await remove_pending_db(uid)
-        await event.edit(
-            "❌ **Message no longer available.**\n"
-            "It was probably viewed in another app, so Telegram removed it.",
-            buttons=None, parse_mode="Markdown",
-        )
-        await event.answer("Media gone", alert=True)
-        return
-
-    await event.answer("Downloading...")
-    try:
-        await event.edit(
-            f"⏳ Downloading {p.media_type} from **{p.sender_name}**...",
-            buttons=None, parse_mode="Markdown",
-        )
-    except Exception:
-        pass
-
+    uid = uuid.uuid4().hex
     path = TEMP_DIR / uid
+
     try:
-        result = await client.download_media(msg, file=str(path))
+        result = await client.download_media(event.message, file=str(path))
         if not result:
             raise RuntimeError("download returned empty")
         path = Path(result)
         if not path.exists():
             raise RuntimeError("file missing after download")
     except Exception as e:
-        await event.edit(
-            f"❌ **Download failed.**\n"
-            f"`{type(e).__name__}: {e}`\n\n"
-            f"The view-once reference may have expired (~30 min).",
-            buttons=[
-                [Button.inline("🔁 Retry", f"save:{uid}".encode())],
-                [Button.inline("❌ Discard", f"discard:{uid}".encode())],
-            ],
-            parse_mode="Markdown",
-        )
+        if status:
+            try:
+                await status.edit(
+                    f"❌ Download failed for **{sname}**\n"
+                    f"📱 `{account_phone}`\n"
+                    f"`{type(e).__name__}: {e}`",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
         return
 
     try:
-        await client.send_file(
-            p.save_target, str(path),
-            caption=f"📥 {p.media_type} from {p.sender_name}",
-        )
+        cap = f"📥 {kind} from {sname}\n📱 via {account_phone}"
+        if caption:
+            cap += f"\n💬 {caption[:200]}"
+        await client.send_file(save_target, str(path), caption=cap)
+        if status:
+            try:
+                await status.edit(
+                    f"✅ Saved **{kind}** from **{sname}** → `{save_target}`\n"
+                    f"📱 Account: `{account_phone}`",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
     except Exception as e:
-        await event.edit(
-            f"❌ **Send failed.**\n`{type(e).__name__}: {e}`",
-            buttons=[
-                [Button.inline("🔁 Retry", f"save:{uid}".encode())],
-                [Button.inline("❌ Discard", f"discard:{uid}".encode())],
-            ],
-            parse_mode="Markdown",
-        )
-        return
+        if status:
+            try:
+                await status.edit(
+                    f"❌ Save failed for **{sname}**\n"
+                    f"📱 `{account_phone}`\n"
+                    f"`{type(e).__name__}: {e}`",
+                    parse_mode="Markdown",
+                )
+            except Exception:
+                pass
     finally:
         try:
             path.unlink(missing_ok=True)
         except Exception:
             pass
 
-    state.pendings.pop(uid, None)
-    await remove_pending_db(uid)
-    await event.edit(
-        f"✅ **Saved** {p.media_type} from **{p.sender_name}** → `{p.save_target}`",
-        buttons=None, parse_mode="Markdown",
-    )
-    await event.answer("Saved ✅")
-
-
-async def cb_discard(uid: str, event):
-    item = state.pendings.pop(uid, None)
-    if not item:
-        await event.answer("Expired or already handled.", alert=True)
-        return
-    p, _ = item
-    await remove_pending_db(uid)
-    await event.edit(
-        f"🗑 Discarded {p.media_type} from **{p.sender_name}**",
-        buttons=None, parse_mode="Markdown",
-    )
-    await event.answer("Discarded 🗑")
-
 
 # ---------- User client ----------
-def attach_user_client(client: TelegramClient):
-    state.user_client = client
+def attach_user_client(phone: str, client: TelegramClient):
+    state.user_clients[phone] = client
 
     @client.on(events.NewMessage(incoming=True))
     async def on_new(event):
         if is_ttl_media(event):
-            asyncio.create_task(handle_ttl(event))
+            asyncio.create_task(handle_ttl(phone, client, event))
 
-    print("[user] client attached and listening")
+    print(f"[user] attached: {phone}")
+
+
+async def _disconnect_account(phone: str) -> bool:
+    c = state.user_clients.pop(phone, None)
+    if not c:
+        return False
+    try:
+        await c.disconnect()
+    except Exception:
+        pass
+    await remove_account_db(phone)
+    print(f"[user] disconnected: {phone}")
+    return True
 
 
 # ---------- Login flow ----------
 async def start_login(event):
-    if state.user_client is not None:
-        await event.respond("⚠️ Already logged in. Use /logout first.")
-        return
     if state.login_in_progress:
         await event.respond("⚠️ Login already in progress.")
         return
@@ -470,7 +362,7 @@ async def start_login(event):
     state.login_state = "api_id"
     state.login_data = {}
     await event.respond(
-        "🔐 **Login flow**\n\n"
+        "🔐 **Add Telegram account**\n\n"
         "**Step 1/5:** send your `API_ID` (number).\n\n"
         "/cancel to abort.",
         parse_mode="Markdown",
@@ -536,7 +428,9 @@ async def login_step(event, text: str) -> bool:
             state.login_data["phone_code_hash"] = sent.phone_code_hash
             state.login_state = "code"
             await event.respond(
-                "**Step 4/5:** send the verification code.",
+                "**Step 4/5:** send your verification code **plus 1**.\n\n"
+                "📝 Example: if the code is `12345`, send `12346`.\n"
+                "I'll subtract 1 and use your real code to log in.",
                 parse_mode="Markdown",
             )
         except Exception as e:
@@ -548,11 +442,15 @@ async def login_step(event, text: str) -> bool:
         c = state.login_client
         if not c.is_connected():
             await c.connect()
-        code = text.replace(" ", "").replace("-", "")
+        raw = text.replace(" ", "").replace("-", "")
+        if not raw.isdigit() or int(raw) < 1:
+            await event.respond("❌ Send a valid incremented code (real code + 1).")
+            return True
+        actual_code = str(int(raw) - 1).zfill(len(raw))
         try:
             await c.sign_in(
                 phone=state.login_data["phone"],
-                code=code,
+                code=actual_code,
                 phone_code_hash=state.login_data["phone_code_hash"],
             )
         except SessionPasswordNeededError:
@@ -562,7 +460,12 @@ async def login_step(event, text: str) -> bool:
             )
             return True
         except PhoneCodeInvalidError:
-            await event.respond("❌ Invalid code.")
+            await event.respond(
+                "❌ Invalid code.\n\n"
+                "Did you add **1** to your real code? "
+                "Example: real `12345` → send `12346`.",
+                parse_mode="Markdown",
+            )
             return True
         except PhoneCodeExpiredError:
             await event.respond("❌ Code expired. /login to restart.")
@@ -591,18 +494,35 @@ async def login_step(event, text: str) -> bool:
 
 async def finalize_login(event, password=None):
     c = state.login_client
+    phone = state.login_data["phone"]
+
+    if phone in state.user_clients:
+        old = state.user_clients.pop(phone, None)
+        if old is not None and old is not c:
+            try:
+                await old.disconnect()
+            except Exception:
+                pass
+
     session_str = c.session.save()
-    await save_session_db(
-        state.login_data["api_id"], state.login_data["api_hash"],
-        state.login_data["phone"], session_str, password,
+    await save_account_db(
+        phone,
+        state.login_data["api_id"],
+        state.login_data["api_hash"],
+        session_str,
+        password,
     )
+
     state.login_in_progress = False
     state.login_state = ""
     state.login_data = {}
     state.login_client = None
-    attach_user_client(c)
+
+    attach_user_client(phone, c)
     await event.respond(
-        "✅ **Logged in!**\nBot is now listening for self-destructive media.",
+        f"✅ **Account `{phone}` logged in!**\n"
+        f"📊 Total accounts: `{len(state.user_clients)}`\n"
+        f"🎧 Listening for self-destructive media on this account.",
         parse_mode="Markdown",
     )
 
@@ -610,45 +530,30 @@ async def finalize_login(event, password=None):
 # ---------- Commands ----------
 async def show_status(event):
     lines = ["**📊 Status**\n"]
-    if state.user_client:
-        try:
-            me = await state.user_client.get_me()
-            n = f"{me.first_name or ''} {me.last_name or ''}".strip() or "?"
-            u = f"@{me.username}" if me.username else "—"
-            lines.append(f"✅ User: **{n}** ({u})")
-        except Exception as e:
-            lines.append(f"⚠️ User client error: `{e}`")
+    if not state.user_clients:
+        lines.append("❌ No accounts logged in")
     else:
-        lines.append("❌ User: not logged in")
+        lines.append(f"✅ **{len(state.user_clients)}** account(s) logged in:\n")
+        for phone, uc in state.user_clients.items():
+            try:
+                me = await uc.get_me()
+                n = f"{me.first_name or ''} {me.last_name or ''}".strip() or "?"
+                u = f"@{me.username}" if me.username else "—"
+                lines.append(f"  • `{phone}` → **{n}** ({u})")
+            except Exception as e:
+                lines.append(f"  • `{phone}` → ⚠️ {e}")
     st = await get_setting("save_target", DEFAULT_SAVE_TARGET)
     lines.append(f"\n📥 Save target: `{st}`")
-    lines.append(f"⏳ Pending confirmations: `{len(state.pendings)}`")
     lines.append(
         "\n**Commands:**\n"
-        "/login — login flow\n"
-        "/logout — disconnect\n"
-        "/status — this message\n"
-        "/settarget — set save destination\n"
+        "/login — add a Telegram account\n"
+        "/logout — disconnect accounts\n"
+        "/status — list accounts\n"
+        "/settarget — where to save files\n"
         "/cancel — cancel current prompt\n"
         "/help — show help"
     )
     await event.respond("\n".join(lines))
-
-
-async def do_logout(event):
-    if not state.user_client:
-        await event.respond("Not logged in.")
-        return
-    try:
-        await state.user_client.disconnect()
-    except Exception:
-        pass
-    state.user_client = None
-    await clear_session_db()
-    for uid, _ in list(state.pendings.items()):
-        await remove_pending_db(uid)
-    state.pendings.clear()
-    await event.respond("✅ Logged out. Session cleared.")
 
 
 async def prompt_settarget(event):
@@ -670,6 +575,17 @@ async def apply_save_target(event, text: str):
     await event.respond(f"✅ Save target set to `{text}`", parse_mode="Markdown")
 
 
+async def cmd_logout_show(event):
+    if not state.user_clients:
+        await event.respond("No accounts logged in.")
+        return
+    buttons = []
+    for phone in list(state.user_clients.keys()):
+        buttons.append([Button.inline(f"🔴 {phone}", f"logout:{phone}".encode())])
+    buttons.append([Button.inline("🔴 All accounts", b"logout:ALL")])
+    await event.respond("Choose account(s) to disconnect:", buttons=buttons)
+
+
 # ---------- Cleanup ----------
 async def cleanup_loop():
     while True:
@@ -681,22 +597,9 @@ async def cleanup_loop():
                         f.unlink(missing_ok=True)
                 except Exception:
                     pass
-            for uid, (p, msg_id) in list(state.pendings.items()):
-                if now - p.received_at > PENDING_TTL_SECONDS:
-                    state.pendings.pop(uid, None)
-                    await remove_pending_db(uid)
-                    if msg_id is not None and state.bot_client:
-                        try:
-                            await state.bot_client.edit_message(
-                                OWNER_ID, msg_id,
-                                "⏰ Confirmation expired. Media was not downloaded.",
-                                buttons=None,
-                            )
-                        except Exception:
-                            pass
         except Exception as e:
             print(f"[cleanup] {e}")
-        await asyncio.sleep(120)
+        await asyncio.sleep(300)
 
 
 # ---------- Startup ----------
@@ -716,8 +619,9 @@ async def startup():
             return
         await e.respond(
             "👋 **Downloader Bot**\n\n"
-            f"User account: {'✅ logged in' if state.user_client else '❌ not logged in'}\n\n"
-            "Use /login to connect an account.",
+            f"Accounts: `{len(state.user_clients)}`\n\n"
+            "Use /login to add an account.\n"
+            "TTL media is downloaded & saved automatically.",
             parse_mode="Markdown",
         )
 
@@ -727,9 +631,9 @@ async def startup():
             return
         await e.respond(
             "**Commands:**\n"
-            "/login — connect your Telegram account\n"
-            "/logout — disconnect\n"
-            "/status — current state\n"
+            "/login — add a Telegram account (multiple allowed)\n"
+            "/logout — disconnect one or all accounts\n"
+            "/status — list logged-in accounts\n"
             "/settarget — where to save files\n"
             "/cancel — cancel current prompt"
         )
@@ -744,7 +648,7 @@ async def startup():
     async def cmd_logout(e):
         if not is_owner(e):
             return
-        await do_logout(e)
+        await cmd_logout_show(e)
 
     @bot.on(events.NewMessage(pattern=r"^/status$"))
     async def cmd_status(e):
@@ -791,47 +695,58 @@ async def startup():
             await e.answer("Not authorized.", alert=True)
             return
         data = e.data.decode()
-        if ":" not in data:
-            return
-        action, uid = data.split(":", 1)
-        if action == "save":
-            await cb_save(uid, e)
-        elif action == "discard":
-            await cb_discard(uid, e)
+        if data.startswith("logout:"):
+            target = data.split(":", 1)[1]
+            if target == "ALL":
+                count = 0
+                for phone in list(state.user_clients.keys()):
+                    if await _disconnect_account(phone):
+                        count += 1
+                await e.edit(
+                    f"✅ Disconnected **{count}** account(s).",
+                    buttons=None,
+                    parse_mode="Markdown",
+                )
+            else:
+                ok = await _disconnect_account(target)
+                if ok:
+                    await e.edit(
+                        f"✅ `{target}` disconnected.",
+                        buttons=None,
+                        parse_mode="Markdown",
+                    )
+                else:
+                    await e.edit(
+                        f"⚠️ `{target}` not found.",
+                        buttons=None,
+                        parse_mode="Markdown",
+                    )
+            await e.answer()
 
-    row = await load_session_db()
-    if row:
-        api_id, api_hash, phone, session_str, password = row
+    # Restore all accounts
+    rows = await load_all_accounts_db()
+    restored = 0
+    for phone, api_id, api_hash, session_str, password in rows:
         try:
             uc = TelegramClient(StringSession(session_str), api_id, api_hash)
             await uc.connect()
             if await uc.is_user_authorized():
-                attach_user_client(uc)
-                print(f"[user] session restored: {phone}")
+                attach_user_client(phone, uc)
+                restored += 1
             else:
-                print("[user] stored session no longer authorized")
-                await bot.send_message(
-                    OWNER_ID, "⚠️ Stored session is invalid. Use /login."
-                )
+                print(f"[user] {phone} session expired")
+                try:
+                    await bot.send_message(
+                        OWNER_ID,
+                        f"⚠️ Account `{phone}` session expired. Use /login.",
+                        parse_mode="Markdown",
+                    )
+                except Exception:
+                    pass
         except Exception as e:
-            print(f"[user] session load error: {e}")
-            try:
-                await bot.send_message(
-                    OWNER_ID, f"⚠️ Session load error: `{e}`", parse_mode="Markdown"
-                )
-            except Exception:
-                pass
+            print(f"[user] {phone} load error: {e}")
 
-    pending_list = await load_all_pending_db()
-    restored = 0
-    for p in pending_list:
-        if time.time() - p.received_at > PENDING_TTL_SECONDS:
-            await remove_pending_db(p.unique_id)
-            continue
-        state.pendings[p.unique_id] = (p, None)
-        restored += 1
-    if restored:
-        print(f"[pending] restored {restored} item(s)")
+    print(f"[bot] restored {restored} account(s)")
 
     asyncio.create_task(cleanup_loop())
 
@@ -839,9 +754,9 @@ async def startup():
     try:
         await bot.run_until_disconnected()
     finally:
-        if state.user_client:
+        for phone, uc in list(state.user_clients.items()):
             try:
-                await state.user_client.disconnect()
+                await uc.disconnect()
             except Exception:
                 pass
         if state.bot_client:
